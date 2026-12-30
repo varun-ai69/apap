@@ -1007,7 +1007,7 @@ router.all('/mcp', async (req: Request, res: Response) => {
 
         // Handle the request with the transport
         await transport.handleRequest(req, res, req.body);
-        if (createdTransport && initializedSessionId && res.statusCode >= 400) {
+        if (createdTransport && res.statusCode >= 400) {
             await cleanupFailedInitialization();
         }
         console.log({ type: 'transport_handled_request' });

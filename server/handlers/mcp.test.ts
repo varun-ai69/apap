@@ -1375,6 +1375,40 @@ describe('MCP Handler', () => {
                 closeSpy.mockRestore();
             }
         });
+
+        it('closes transport when handleRequest returns 4xx before onsessioninitialized (e.g. 406 Accept)', async () => {
+            process.env.MCP_MAX_SESSIONS = '1';
+            const initPayload = {
+                jsonrpc: '2.0',
+                id: 209,
+                method: 'initialize',
+                params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'pre-init-406', version: '1.0' } },
+            };
+            const closeSpy = jest.spyOn(NodeStreamableHTTPServerTransport.prototype, 'close');
+
+            try {
+                const failedRes = await request(app)
+                    .post('/mcp')
+                    .set('Accept', 'application/json')
+                    .send(initPayload);
+
+                expect(failedRes.status).toBe(406);
+                expect(failedRes.headers['mcp-session-id']).toBeUndefined();
+                expect(closeSpy).toHaveBeenCalledTimes(1);
+                expect(Object.keys(transports)).toHaveLength(0);
+                expect(Object.keys(sessionLastActivity)).toHaveLength(0);
+
+                // Subsequent valid initialize still succeeds within MCP_MAX_SESSIONS=1.
+                const retryRes = await request(app)
+                    .post('/mcp')
+                    .set('Accept', 'application/json, text/event-stream')
+                    .send(initPayload);
+                expect(retryRes.status).toBe(200);
+                expect(Object.keys(transports)).toEqual(['test-session-123']);
+            } finally {
+                closeSpy.mockRestore();
+            }
+        });
     });
 
     // =========================================================================
