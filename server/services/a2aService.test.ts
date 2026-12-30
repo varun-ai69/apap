@@ -112,6 +112,115 @@ describe('ApapA2AService', () => {
             request,
         );
     });
+
+    test('trigger-agreement accepts the URI returned by list-agreements without agreements:read', async () => {
+        const uri = 'ap://agreement-demo@1.0.0';
+        const listAgreements = jest.fn().mockResolvedValue([{ id: 42, uri, template: 'ap://tpl', agreementStatus: 'DRAFT', data: {} }]);
+        const resolveAgreementId = jest.fn().mockResolvedValue(42);
+        const triggerAgreement = jest.fn().mockResolvedValue({ result: { penalty: 10 }, state: { count: 1 } });
+        const service = new ApapA2AService({ listAgreements, resolveAgreementId, triggerAgreement } as any);
+
+        const listed = await service.execute(
+            context(['apap:agreements:read']),
+            { skillId: 'list-agreements', input: {} },
+        );
+        const listedItem = (listed.result as Array<Record<string, unknown>>)[0];
+        expect(listedItem).not.toHaveProperty('id');
+        expect(listedItem.$identifier).toBe(uri);
+
+        const triggerContext = context(['apap:trigger:invoke']);
+        const request = { $class: 'org.example.Request', amount: 10 };
+        const triggered = await service.execute(
+            triggerContext,
+            { skillId: 'trigger-agreement', input: { id: listedItem.$identifier, request } },
+        );
+
+        expect(resolveAgreementId).toHaveBeenCalledWith(triggerContext, uri, 'agreements:trigger');
+        expect(triggerAgreement).toHaveBeenCalledWith(triggerContext, 42, request);
+        expect(triggered).toEqual({
+            skillId: 'trigger-agreement',
+            result: { result: { penalty: 10 }, state: { count: 1 } },
+        });
+    });
+
+    test('trigger-agreement rejects URI invocation when principal lacks apap:trigger:invoke before resolving ID', async () => {
+        const resolveAgreementId = jest.fn();
+        const triggerAgreement = jest.fn();
+        const service = new ApapA2AService({ resolveAgreementId, triggerAgreement } as any);
+
+        await expect(service.execute(
+            context(['apap:agreements:read']),
+            { skillId: 'trigger-agreement', input: { id: 'demo:a2a', request: {} } },
+        )).rejects.toMatchObject({ code: 'INSUFFICIENT_SCOPE', statusCode: 403 });
+
+        expect(resolveAgreementId).not.toHaveBeenCalled();
+        expect(triggerAgreement).not.toHaveBeenCalled();
+    });
+
+    test('trigger-agreement resolves agreement URI via real resolveAgreementId and propagates AGREEMENT_NOT_FOUND', async () => {
+        const limit = jest.fn()
+            .mockResolvedValueOnce([{ id: 42 }])
+            .mockResolvedValueOnce([]);
+        const where = jest.fn(() => ({ limit }));
+        const from = jest.fn(() => ({ where }));
+        const select = jest.fn(() => ({ from }));
+        const fakeDb = { select } as unknown as Database;
+
+        const triggerAgreement = jest.fn().mockResolvedValue({ result: { ok: true } });
+        const service = new ApapA2AService({ triggerAgreement } as any);
+        const actorContext = createPolicyContext(fakeDb, principal(['apap:trigger:invoke']));
+        const request = { $class: 'org.example.Request' };
+
+        await expect(service.execute(
+            actorContext,
+            { skillId: 'trigger-agreement', input: { id: 'https://example.com/agreements/42', request } },
+        )).resolves.toEqual({
+            skillId: 'trigger-agreement',
+            result: { result: { ok: true } },
+        });
+        expect(select).toHaveBeenCalledTimes(1);
+        expect(triggerAgreement).toHaveBeenCalledWith(actorContext, 42, request);
+
+        await expect(service.execute(
+            actorContext,
+            { skillId: 'trigger-agreement', input: { id: 'https://example.com/agreements/missing', request } },
+        )).rejects.toMatchObject({ code: 'AGREEMENT_NOT_FOUND', statusCode: 404 });
+        expect(triggerAgreement).toHaveBeenCalledTimes(1);
+    });
+
+    test.each([
+        'demo:a2a',
+        'ap://agreement-1@1.0.0',
+        'https://example.com/agreements/1',
+    ])('trigger-agreement accepts valid URI format %p', async (uri) => {
+        const resolveAgreementId = jest.fn().mockResolvedValue(9);
+        const triggerAgreement = jest.fn().mockResolvedValue({ result: { ok: true } });
+        const service = new ApapA2AService({ resolveAgreementId, triggerAgreement } as any);
+
+        await service.execute(
+            context(['apap:trigger:invoke']),
+            { skillId: 'trigger-agreement', input: { id: uri, request: {} } },
+        );
+        expect(resolveAgreementId).toHaveBeenCalledWith(expect.anything(), uri, 'agreements:trigger');
+        expect(triggerAgreement).toHaveBeenCalledWith(expect.anything(), 9, {});
+    });
+
+    test.each([' demo:a2a', '123abc', 'not-a-uri', ':missing-scheme'])(
+        'trigger-agreement rejects invalid identifier string %p before resolution',
+        async (badId) => {
+            const resolveAgreementId = jest.fn();
+            const triggerAgreement = jest.fn();
+            const service = new ApapA2AService({ resolveAgreementId, triggerAgreement } as any);
+
+            await expect(service.execute(
+                context(['apap:trigger:invoke']),
+                { skillId: 'trigger-agreement', input: { id: badId, request: {} } },
+            )).rejects.toMatchObject({ code: 'INVALID_PAYLOAD' });
+
+            expect(resolveAgreementId).not.toHaveBeenCalled();
+            expect(triggerAgreement).not.toHaveBeenCalled();
+        },
+    );
     describe.each([
         ['get-template', 'apap:templates:read', 'getTemplateById'],
         ['get-agreement', 'apap:agreements:read', 'getAgreementById'],

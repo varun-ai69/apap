@@ -7,6 +7,7 @@ import { NoneAdapter } from '../auth/noneAdapter';
 import type { A2AConfig } from '../config';
 import type { Database } from '../db/client';
 import { ApapA2AService } from '../services/a2aService';
+import { AgreementNotFoundError } from '../services/errors';
 import { createA2AComponents } from './a2a';
 
 const jwt = {
@@ -198,6 +199,114 @@ describe('A2A Express integration', () => {
             3,
             triggerInput.request,
         );
+    });
+
+    test('triggers an agreement using the URI returned by list-agreements over HTTP', async () => {
+        const uri = 'demo:a2a-agreement';
+        const listAgreements = jest.fn().mockResolvedValue([
+            { id: 12, uri, template: 'ap://tpl@1.0.0', agreementStatus: 'DRAFT', data: {} },
+        ]);
+        const resolveAgreementId = jest.fn()
+            .mockResolvedValueOnce(12)
+            .mockRejectedValueOnce(new AgreementNotFoundError('demo:missing'));
+        const triggerAgreement = jest.fn().mockResolvedValue({ result: { paid: true }, state: { count: 1 } });
+        const service = new ApapA2AService({ listAgreements, resolveAgreementId, triggerAgreement } as any);
+        const app = buildApp(new JwtAdapter(jwt), service);
+
+        const listedResponse = await request(app)
+            .post('/a2a')
+            .set('Authorization', await bearer('agent-7', 'org-4', 'apap:agreements:read'))
+            .set('A2A-Version', '1.0')
+            .send({
+                ...sendMessage,
+                id: 'list-ag-1',
+                params: {
+                    message: {
+                        messageId: 'list-msg-1',
+                        role: 'ROLE_USER',
+                        parts: [{ data: { skillId: 'list-agreements', input: {} }, mediaType: 'application/json' }],
+                    },
+                },
+            });
+
+        expect(listedResponse.status).toBe(200);
+        expect(listedResponse.body.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+        const listedAgreement = listedResponse.body.result.task.artifacts[0].parts[0].data[0];
+        expect(listedAgreement).not.toHaveProperty('id');
+        expect(listedAgreement.$identifier).toBe(uri);
+
+        const triggerPayload = { $class: 'org.example.Request', amount: 25 };
+        const triggerResponse = await request(app)
+            .post('/a2a')
+            .set('Authorization', await bearer('agent-7', 'org-4', 'apap:trigger:invoke'))
+            .set('A2A-Version', '1.0')
+            .send({
+                ...sendMessage,
+                id: 'trigger-uri-1',
+                params: {
+                    message: {
+                        messageId: 'trigger-msg-1',
+                        role: 'ROLE_USER',
+                        parts: [{
+                            data: {
+                                skillId: 'trigger-agreement',
+                                input: { id: listedAgreement.$identifier, request: triggerPayload },
+                            },
+                            mediaType: 'application/json',
+                        }],
+                    },
+                },
+            });
+
+        expect(triggerResponse.status).toBe(200);
+        expect(triggerResponse.body.result.task.status.state).toBe('TASK_STATE_COMPLETED');
+        expect(triggerResponse.body.result.task.artifacts[0].parts[0].data).toEqual({
+            result: { paid: true },
+            state: { count: 1 },
+        });
+        expect(resolveAgreementId).toHaveBeenCalledWith(
+            expect.objectContaining({
+                principal: expect.objectContaining({ sub: 'agent-7', orgId: 'org-4' }),
+            }),
+            uri,
+            'agreements:trigger',
+        );
+        expect(triggerAgreement).toHaveBeenCalledWith(
+            expect.objectContaining({
+                principal: expect.objectContaining({ sub: 'agent-7', orgId: 'org-4' }),
+            }),
+            12,
+            triggerPayload,
+        );
+
+        const missingResponse = await request(app)
+            .post('/a2a')
+            .set('Authorization', await bearer('agent-7', 'org-4', 'apap:trigger:invoke'))
+            .set('A2A-Version', '1.0')
+            .send({
+                ...sendMessage,
+                id: 'trigger-uri-missing',
+                params: {
+                    message: {
+                        messageId: 'trigger-msg-missing',
+                        role: 'ROLE_USER',
+                        parts: [{
+                            data: {
+                                skillId: 'trigger-agreement',
+                                input: { id: 'demo:missing', request: triggerPayload },
+                            },
+                            mediaType: 'application/json',
+                        }],
+                    },
+                },
+            });
+
+        expect(missingResponse.status).toBe(200);
+        expect(missingResponse.body.result.task.status.state).toBe('TASK_STATE_FAILED');
+        expect(missingResponse.body.result.task.status.message.parts[0].data.error).toMatchObject({
+            code: 'AGREEMENT_NOT_FOUND',
+        });
+        expect(triggerAgreement).toHaveBeenCalledTimes(1);
     });
 
     test('isolates stored tasks by principal and organization', async () => {

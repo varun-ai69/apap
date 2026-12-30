@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { getTemplateById, getTemplateByUri, listTemplates } from './templateService';
-import { getAgreementById, getAgreementByUri, listAgreements, triggerAgreement } from './agreementService';
+import { getAgreementById, getAgreementByUri, listAgreements, resolveAgreementId, triggerAgreement } from './agreementService';
+import { isUriIdentifier } from './identifiers';
 import { InvalidPayloadError } from './errors';
 import { authorize, type PolicyAction, type PolicyContext, type PolicyResource } from './policy';
 import { agreementToConcerto, templateToConcerto } from '../handlers/concertoSerialization';
@@ -46,7 +47,7 @@ export const A2A_SKILLS = [
         id: 'trigger-agreement',
         name: 'Trigger agreement',
         action: 'agreements:trigger',
-        description: 'Execute an agreement request and persist its resulting state.',
+        description: 'Execute an agreement request by numeric ID or URI and persist its resulting state.',
         scope: 'apap:trigger:invoke',
         tags: ['apap', 'agreements', 'execution'],
         example: {
@@ -87,12 +88,17 @@ const pageSchema = z.object({
 const id = integer().pipe(z.number().positive().max(PG_INT4_MAX));
 
 // A positive integer ID, or an absolute URI as returned by the list skills.
+const idOrUri = z.union([
+    id,
+    z.string().refine(isUriIdentifier, { message: 'Expected a valid URI identifier' }),
+]);
+
 const idOrUriSchema = z.object({
-    id: z.union([id, z.string().regex(/^[a-z][a-z0-9+.-]*:/i)]),
+    id: idOrUri,
 }).strict();
 
 const triggerSchema = z.object({
-    id,
+    id: idOrUri,
     request: z.record(z.string(), z.unknown()),
 }).strict();
 
@@ -103,6 +109,7 @@ type Operations = {
     listAgreements: typeof listAgreements;
     getAgreementById: typeof getAgreementById;
     getAgreementByUri: typeof getAgreementByUri;
+    resolveAgreementId: typeof resolveAgreementId;
     triggerAgreement: typeof triggerAgreement;
 };
 
@@ -113,6 +120,7 @@ const defaultOperations: Operations = {
     listAgreements,
     getAgreementById,
     getAgreementByUri,
+    resolveAgreementId,
     triggerAgreement,
 };
 
@@ -186,7 +194,12 @@ function prepareSkill(skill: typeof A2A_SKILLS[number], rawInput: unknown): Prep
                 skillId: skill.id,
                 action: skill.action,
                 resource: { type: 'agreement', id: input.id },
-                invoke: (operations, context) => operations.triggerAgreement(context, input.id, input.request),
+                invoke: async (operations, context) => {
+                    const agreementId = typeof input.id === 'number'
+                        ? input.id
+                        : await operations.resolveAgreementId(context, input.id, skill.action);
+                    return operations.triggerAgreement(context, agreementId, input.request);
+                },
             };
         }
     }
